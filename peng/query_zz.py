@@ -3,7 +3,7 @@
 查询脚本：对已构建的庄子知识图谱进行查询
 
 使用 test_d6_rag.py 构建的知识图谱存储目录 (rag_storage_zz)。
-支持交互式查询和批量查询两种模式。
+支持交互式查询、批量查询和 debug 模式。
 """
 
 import os
@@ -23,6 +23,7 @@ _project_root = Path(__file__).parent.parent
 load_dotenv(dotenv_path=_project_root / ".env", override=False)
 
 from openai import AsyncOpenAI
+from lightrag import QueryParam
 from lightrag.llm.openai import openai_embed
 from lightrag.utils import EmbeddingFunc, logger
 from raganything import RAGAnything, RAGAnythingConfig
@@ -77,7 +78,55 @@ async def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwar
 
 
 # ============================================================
-# 查询模式
+# Debug 查询：输出检索到的上下文
+# ============================================================
+async def debug_query(rag: RAGAnything, query: str, mode: str = "hybrid"):
+    """Debug 模式：只返回检索到的上下文，不调用 LLM 生成回答"""
+    print(f"\n{'═' * 60}")
+    print(f"[DEBUG] 查询: {query}")
+    print(f"[DEBUG] 模式: {mode}")
+    print(f"{'═' * 60}")
+
+    # 使用 only_need_context=True 只获取上下文
+    query_param = QueryParam(mode=mode, only_need_context=True)
+    context = await rag.lightrag.aquery(query, param=query_param)
+
+    print(f"\n{'─' * 60}")
+    print("检索到的上下文:")
+    print(f"{'─' * 60}")
+    print(context)
+    print(f"{'─' * 60}")
+    print(f"上下文长度: {len(context)} 字符")
+    print(f"{'═' * 60}")
+
+    return context
+
+
+async def debug_query_interactive(rag: RAGAnything, mode: str = "hybrid"):
+    """交互式 debug 查询"""
+    print("\n进入 Debug 查询模式（输入 'quit' 或 'exit' 退出）")
+    print(f"查询模式: {mode}")
+    print("将输出检索到的上下文，不调用 LLM 生成回答")
+    print("─" * 50)
+
+    while True:
+        try:
+            query = input("\n请输入问题: ").strip()
+            if not query:
+                continue
+            if query.lower() in ("quit", "exit", "q"):
+                print("退出查询。")
+                break
+
+            await debug_query(rag, query, mode=mode)
+
+        except (KeyboardInterrupt, EOFError):
+            print("\n退出查询。")
+            break
+
+
+# ============================================================
+# 普通查询模式
 # ============================================================
 async def interactive_query(rag: RAGAnything, mode: str = "hybrid"):
     """交互式查询模式"""
@@ -156,7 +205,24 @@ async def main():
     # 5. 解析命令行参数
     args = sys.argv[1:]
 
-    if "--batch" in args:
+    if "--debug" in args:
+        # Debug 模式: query_zz.py --debug [--mode hybrid] ["问题"]
+        mode = "hybrid"
+        if "--mode" in args:
+            idx = args.index("--mode")
+            if idx + 1 < len(args):
+                mode = args[idx + 1]
+
+        # 提取非 flag 参数作为查询
+        query_args = [a for a in args if a not in ("--debug", "--mode", mode)]
+        if query_args:
+            # 单条 debug 查询
+            await debug_query(rag, query_args[0], mode=mode)
+        else:
+            # 交互式 debug 查询
+            await debug_query_interactive(rag, mode=mode)
+
+    elif "--batch" in args:
         # 批量查询模式: query_zz.py --batch "问题1" "问题2" ...
         batch_queries = [a for a in args if a != "--batch"]
         if not batch_queries:
@@ -203,9 +269,11 @@ def run():
     print(f"存储目录: {WORKING_DIR}")
     print()
     print("用法:")
-    print("  交互式:  python query_zz.py")
-    print("  指定模式: python query_zz.py --mode naive|local|global|hybrid")
-    print("  批量查询: python query_zz.py --batch \"问题1\" \"问题2\"")
+    print("  交互式:      python query_zz.py")
+    print("  指定模式:     python query_zz.py --mode naive|local|global|hybrid")
+    print("  批量查询:     python query_zz.py --batch \"问题1\" \"问题2\"")
+    print("  Debug模式:    python query_zz.py --debug \"问题\"")
+    print("  Debug交互:    python query_zz.py --debug --mode hybrid")
 
     asyncio.run(main())
 
