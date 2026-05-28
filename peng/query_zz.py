@@ -27,6 +27,7 @@ from lightrag import QueryParam
 from lightrag.llm.openai import openai_embed
 from lightrag.utils import EmbeddingFunc, logger
 from raganything import RAGAnything, RAGAnythingConfig
+from rerank_server import local_rerank
 
 
 # ============================================================
@@ -192,6 +193,7 @@ async def main():
         config=config,
         llm_model_func=llm_model_func,
         embedding_func=emb_func,
+        lightrag_kwargs={"rerank_model_func": local_rerank},
     )
 
     # 4. 初始化 LightRAG（加载已有知识图谱存储）
