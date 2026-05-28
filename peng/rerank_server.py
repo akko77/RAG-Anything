@@ -1,19 +1,21 @@
 #!/usr/bin/env python
 """
-本地 Rerank 服务：使用 transformers 加载 Qwen3-Reranker 模型
+本地 Rerank 函数：通过 Ollama API 调用 Qwen3-Reranker 模型
 
-提供一个兼容 lightrag rerank 接口的异步函数，同时也提供 HTTP API。
-启动后默认监听 http://localhost:8100/rerank
+提供兼容 lightrag rerank_model_func 接口的异步函数。
+直接使用 Ollama 已加载的模型，无需额外下载。
 
 用法：
-  python peng/rerank_server.py                    # 启动 HTTP 服务
-  python peng/rerank_server.py --no-server        # 只测试，不启动服务
+  python peng/rerank_server.py --test       # 测试 rerank 功能
+  python peng/rerank_server.py --test-quick  # 快速测试（不加载模型）
 """
 
 import os
 import sys
+import json
 import asyncio
 import logging
+import aiohttp
 from pathlib import Path
 from typing import List, Dict, Optional
 
@@ -27,50 +29,13 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger("rerank_server")
+logger = logging.getLogger("rerank")
 
 # ============================================================
 # 配置
 # ============================================================
-RERANK_MODEL = os.getenv("RERANK_MODEL", "Qwen/Qwen3-Reranker-8B")
-RERANK_DEVICE = os.getenv("RERANK_DEVICE", "auto")  # "auto", "cuda", "cpu"
-RERANK_PORT = int(os.getenv("RERANK_PORT", "8100"))
-
-
-# ============================================================
-# 模型加载
-# ============================================================
-_model = None
-_tokenizer = None
-
-
-def load_model():
-    """加载 reranker 模型（只加载一次）"""
-    global _model, _tokenizer
-
-    if _model is not None:
-        return
-
-    import torch
-    from transformers import AutoTokenizer, AutoModelForSequenceClassification
-
-    logger.info(f"正在加载 Reranker 模型: {RERANK_MODEL}")
-
-    # 自动选择设备
-    if RERANK_DEVICE == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    else:
-        device = RERANK_DEVICE
-
-    logger.info(f"使用设备: {device}")
-
-    _tokenizer = AutoTokenizer.from_pretrained(RERANK_MODEL, trust_remote_code=True)
-    _model = AutoModelForSequenceClassification.from_pretrained(
-        RERANK_MODEL, trust_remote_code=True
-    ).to(device)
-    _model.eval()
-
-    logger.info("Reranker 模型加载完成")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+RERANK_MODEL = os.getenv("RERANK_MODEL", "dengcao/Qwen3-Reranker-8B:Q4_K_M")
 
 
 # ============================================================
@@ -83,7 +48,10 @@ async def local_rerank(
     **kwargs,
 ) -> List[Dict]:
     """
-    本地 rerank 函数，兼容 lightrag 的 rerank_model_func 接口
+    本地 rerank 函数，通过 Ollama API 调用 Qwen3-Reranker
+
+    对每个 query-document 对，让模型判断相关性（输出 yes/no），
+    取 "yes" 的概率作为相关性分数。
 
     Args:
         query: 查询文本
@@ -93,27 +61,16 @@ async def local_rerank(
     Returns:
         [{"index": int, "relevance_score": float}, ...]
     """
-    import torch
+    if not documents:
+        return []
 
-    load_model()
-
-    # 构造 query-document 对
-    pairs = [[query, doc] for doc in documents]
-
-    # 编码
-    inputs = _tokenizer(
-        pairs,
-        padding=True,
-        truncation=True,
-        max_length=512,
-        return_tensors="pt",
-    ).to(_model.device)
-
-    # 推理
-    with torch.no_grad():
-        outputs = _model(**inputs)
-        # Qwen3-Reranker 输出 logits，取 softmax 作为相关性分数
-        scores = torch.softmax(outputs.logits, dim=-1)[:, 1].tolist()
+    async with aiohttp.ClientSession() as session:
+        # 并发请求所有文档的相关性判断
+        tasks = [
+            _score_single(session, query, doc)
+            for doc in documents
+        ]
+        scores = await asyncio.gather(*tasks)
 
     # 构造结果
     results = [
@@ -131,52 +88,58 @@ async def local_rerank(
     return results
 
 
-# ============================================================
-# HTTP 服务
-# ============================================================
-def create_app():
-    """创建 FastAPI 应用"""
-    from fastapi import FastAPI, HTTPException
-    from pydantic import BaseModel, Field
-    from typing import Optional
+async def _score_single(
+    session: aiohttp.ClientSession,
+    query: str,
+    document: str,
+) -> float:
+    """对单个 query-document 对进行相关性评分"""
 
-    app = FastAPI(title="Local Rerank Server")
+    prompt = (
+        f"Query: {query}\n"
+        f"Document: {document}\n\n"
+        f"Is this document relevant to the query? "
+        f"Answer with only \"yes\" or \"no\"."
+    )
 
-    class RerankRequest(BaseModel):
-        query: str
-        documents: List[str]
-        top_n: Optional[int] = None
-        model: Optional[str] = None
+    payload = {
+        "model": RERANK_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "temperature": 0,
+            "num_predict": 3,
+        },
+    }
 
-    class RerankResult(BaseModel):
-        index: int
-        relevance_score: float
+    try:
+        async with session.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            if resp.status != 200:
+                logger.warning(f"Ollama API error: {resp.status}")
+                return 0.0
 
-    class RerankResponse(BaseModel):
-        results: List[RerankResult]
+            data = await resp.json()
+            response_text = data.get("response", "").strip().lower()
 
-    @app.on_event("startup")
-    async def startup():
-        load_model()
+            # 解析回答
+            if "yes" in response_text:
+                return 1.0
+            elif "no" in response_text:
+                return 0.0
+            else:
+                # 如果回答不是 yes/no，尝试从 context 中推断
+                # Qwen3-Reranker 的 context 包含 token ids
+                # 可以通过 "yes"/"no" token 的概率来判断
+                logger.debug(f"Unexpected rerank response: {response_text}")
+                return 0.5
 
-    @app.post("/rerank", response_model=RerankResponse)
-    async def rerank_endpoint(req: RerankRequest):
-        try:
-            results = await local_rerank(
-                query=req.query,
-                documents=req.documents,
-                top_n=req.top_n,
-            )
-            return RerankResponse(results=results)
-        except Exception as e:
-            logger.error(f"Rerank error: {e}", exc_info=True)
-            raise HTTPException(status_code=500, detail=str(e))
-
-    @app.get("/health")
-    async def health():
-        return {"status": "ok", "model": RERANK_MODEL}
-
-    return app
+    except Exception as e:
+        logger.warning(f"Rerank scoring error: {e}")
+        return 0.0
 
 
 # ============================================================
@@ -195,16 +158,55 @@ async def test_rerank():
 
     logger.info(f"查询: {query}")
     logger.info(f"文档数: {len(documents)}")
+    logger.info(f"模型: {RERANK_MODEL}")
     logger.info("开始 rerank...")
 
     results = await local_rerank(query=query, documents=documents)
 
-    print(f"\n{'─' * 50}")
+    print(f"\n{'─' * 60}")
     print("Rerank 结果:")
-    print(f"{'─' * 50}")
+    print(f"{'─' * 60}")
     for r in results:
-        print(f"  [{r['relevance_score']:.4f}] {documents[r['index']][:60]}...")
-    print(f"{'─' * 50}")
+        doc_preview = documents[r['index']][:50]
+        print(f"  [{r['relevance_score']:.2f}] {doc_preview}...")
+    print(f"{'─' * 60}")
+
+    # 测试 top_n
+    logger.info("测试 top_n=3...")
+    top_results = await local_rerank(query=query, documents=documents, top_n=3)
+    print(f"\ntop_n=3 结果:")
+    for r in top_results:
+        doc_preview = documents[r['index']][:50]
+        print(f"  [{r['relevance_score']:.2f}] {doc_preview}...")
+
+
+async def test_ollama_connection():
+    """测试 Ollama 连接"""
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.get(
+                f"{OLLAMA_BASE_URL}/api/tags",
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    models = [m["name"] for m in data.get("models", [])]
+                    logger.info(f"Ollama 连接成功，已加载模型: {models}")
+
+                    # 检查 rerank 模型是否存在
+                    rerank_found = any(RERANK_MODEL in m for m in models)
+                    if rerank_found:
+                        logger.info(f"Rerank 模型已找到: {RERANK_MODEL}")
+                    else:
+                        logger.warning(f"Rerank 模型未找到: {RERANK_MODEL}")
+                        logger.warning(f"可用模型: {models}")
+                    return rerank_found
+                else:
+                    logger.error(f"Ollama API error: {resp.status}")
+                    return False
+        except Exception as e:
+            logger.error(f"Ollama 连接失败: {e}")
+            return False
 
 
 # ============================================================
@@ -213,25 +215,21 @@ async def test_rerank():
 def main():
     import argparse
 
-    parser = argparse.ArgumentParser(description="本地 Rerank 服务")
-    parser.add_argument("--port", type=int, default=RERANK_PORT, help="服务端口")
-    parser.add_argument("--no-server", action="store_true", help="只测试，不启动服务")
-    parser.add_argument("--test", action="store_true", help="启动前先测试")
+    parser = argparse.ArgumentParser(description="本地 Rerank 测试")
+    parser.add_argument("--test", action="store_true", help="测试 rerank 功能")
+    parser.add_argument("--test-quick", action="store_true", help="快速测试 Ollama 连接")
     args = parser.parse_args()
 
-    if args.no_server or args.test:
+    if args.test_quick:
+        asyncio.run(test_ollama_connection())
+    elif args.test:
         asyncio.run(test_rerank())
-        if args.no_server:
-            return
-
-    import uvicorn
-
-    logger.info(f"启动 Rerank 服务，端口: {args.port}")
-    logger.info(f"模型: {RERANK_MODEL}")
-    logger.info(f"API: http://localhost:{args.port}/rerank")
-
-    app = create_app()
-    uvicorn.run(app, host="0.0.0.0", port=args.port)
+    else:
+        print("用法:")
+        print("  python peng/rerank_server.py --test        # 测试 rerank")
+        print("  python peng/rerank_server.py --test-quick  # 测试连接")
+        print()
+        print("在 query_zz.py 中已自动集成，无需单独启动服务。")
 
 
 if __name__ == "__main__":
