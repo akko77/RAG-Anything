@@ -145,7 +145,15 @@ async def main():
         embedding_func=emb_func,
     )
 
-    # 4. 解析命令行参数
+    # 4. 初始化 LightRAG（加载已有知识图谱存储）
+    logger.info("正在加载已有知识图谱...")
+    result = await rag._ensure_lightrag_initialized()
+    if not result.get("success"):
+        print(f"错误: 加载知识图谱失败: {result.get('error')}")
+        sys.exit(1)
+    logger.info("知识图谱加载完成")
+
+    # 5. 解析命令行参数
     args = sys.argv[1:]
 
     if "--batch" in args:
@@ -170,7 +178,7 @@ async def main():
         # 默认交互式查询
         await interactive_query(rag)
 
-    # 5. 清理
+    # 6. 清理
     await rag.finalize_storages()
 
 
