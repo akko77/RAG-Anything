@@ -27,6 +27,7 @@ from lightrag import QueryParam
 from lightrag.llm.openai import openai_embed
 from lightrag.utils import EmbeddingFunc, logger
 from raganything import RAGAnything, RAGAnythingConfig
+from raganything.prompt_manager import set_prompt_language
 from rerank_server import local_rerank
 
 
@@ -169,6 +170,9 @@ async def batch_query(rag: RAGAnything, queries: list, mode: str = "hybrid"):
 # 主流程
 # ============================================================
 async def main():
+    # 0. 设置中文提示词
+    set_prompt_language("zh")
+
     # 1. 创建配置（与构建时一致，但不需要 parser 相关配置）
     config = RAGAnythingConfig(
         working_dir=WORKING_DIR,

@@ -25,6 +25,7 @@ from openai import AsyncOpenAI
 from lightrag.llm.openai import openai_embed
 from lightrag.utils import EmbeddingFunc, logger
 from raganything import RAGAnything, RAGAnythingConfig
+from raganything.prompt_manager import set_prompt_language
 
 
 # ============================================================
@@ -129,7 +130,10 @@ async def process_and_query():
         embedding_func=emb_func,
     )
 
-    # 4. 处理文档
+    # 4. 设置中文提示词（知识图谱实体/关系提取用中文）
+    set_prompt_language("zh")
+
+    # 5. 处理文档
     logger.info("正在解析并插入文档到知识图谱...")
     await rag.process_document_complete(
         file_path=PDF_PATH,
@@ -138,7 +142,7 @@ async def process_and_query():
     )
     logger.info("文档处理完成！")
 
-    # 5. 执行查询
+    # 6. 执行查询
     queries = [
         # "D6.0 版本有哪些主要的新功能？",
         # "D6.0 版本修复了哪些已知问题？",
@@ -158,7 +162,7 @@ async def process_and_query():
         print(f"Q: {query}")
         print(f"A: {result}")
 
-    # 6. 清理
+    # 7. 清理
     await rag.finalize_storages()
     logger.info("\n测试完成！")
 
