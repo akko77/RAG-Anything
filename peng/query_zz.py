@@ -8,6 +8,7 @@
 
 import os
 import sys
+import time
 import asyncio
 import logging
 from pathlib import Path
@@ -77,6 +78,53 @@ async def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwar
         **clean_kwargs,
     )
     return response.choices[0].message.content
+
+
+# ============================================================
+# 计时查询：拆分各阶段耗时
+# ============================================================
+async def timed_query(rag: RAGAnything, query: str, mode: str = "hybrid",
+                      conversation_history=None, history_turns: int = 10):
+    """带计时的查询，拆分出各阶段耗时"""
+    timings = {}
+
+    # 阶段 1: 检索上下文（含关键词提取 + 向量搜索 + 图遍历 + rerank）
+    t0 = time.time()
+    context_param = QueryParam(
+        mode=mode,
+        only_need_context=True,
+        conversation_history=conversation_history or [],
+        history_turns=history_turns,
+    )
+    context = await rag.lightrag.aquery(query, param=context_param)
+    t1 = time.time()
+    timings["检索"] = t1 - t0
+    context_len = len(context) if context else 0
+
+    # 阶段 2: LLM 生成回答
+    t2 = time.time()
+    result = await rag.aquery(
+        query,
+        mode=mode,
+        conversation_history=conversation_history or [],
+        history_turns=history_turns,
+    )
+    t3 = time.time()
+    timings["LLM生成"] = t3 - t2
+    timings["总耗时"] = t3 - t0
+
+    # 打印计时结果
+    print(f"\n{'─' * 50}")
+    print(f"AI: {result}")
+    print(f"{'─' * 50}")
+    print(f"⏱ 耗时统计:")
+    for step, duration in timings.items():
+        bar = "█" * int(duration / 0.5)  # 每 0.5 秒一个方块
+        print(f"  {step:8s} {duration:6.2f}s {bar}")
+    print(f"  {'上下文':8s} {context_len:6d} 字符")
+    print(f"{'─' * 50}")
+
+    return result
 
 
 # ============================================================
@@ -172,16 +220,12 @@ async def interactive_query(rag: RAGAnything, mode: str = "hybrid", history_turn
                     print(f"无效模式，可选: naive, local, global, hybrid, mix")
                 continue
 
-            # 查询（带对话历史）
-            result = await rag.aquery(
-                query,
-                mode=mode,
+            # 查询（带对话历史 + 计时）
+            result = await timed_query(
+                rag, query, mode=mode,
                 conversation_history=conversation_history,
                 history_turns=history_turns,
             )
-
-            print(f"\nAI: {result}")
-            print("─" * 50)
 
             # 记录对话历史
             conversation_history.append({"role": "user", "content": query})
