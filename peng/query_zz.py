@@ -128,26 +128,64 @@ async def debug_query_interactive(rag: RAGAnything, mode: str = "hybrid"):
 
 
 # ============================================================
-# 普通查询模式
+# 连续对话模式
 # ============================================================
-async def interactive_query(rag: RAGAnything, mode: str = "hybrid"):
-    """交互式查询模式"""
-    print("\n进入交互式查询模式（输入 'quit' 或 'exit' 退出）")
-    print(f"查询模式: {mode}")
+async def interactive_query(rag: RAGAnything, mode: str = "hybrid", history_turns: int = 10):
+    """连续对话模式，支持上下文记忆"""
+    conversation_history = []
+
+    print("\n进入连续对话模式")
+    print(f"查询模式: {mode} | 记忆轮数: {history_turns}")
+    print("─" * 50)
+    print("命令: quit/exit/q=退出 | clear=清空历史 | history=查看历史 | mode <名称>=切换模式")
     print("─" * 50)
 
     while True:
         try:
-            query = input("\n请输入问题: ").strip()
+            query = input("\n你: ").strip()
             if not query:
                 continue
+
+            # 内置命令
             if query.lower() in ("quit", "exit", "q"):
                 print("退出查询。")
                 break
+            if query.lower() == "clear":
+                conversation_history.clear()
+                print("已清空对话历史。")
+                continue
+            if query.lower() == "history":
+                if not conversation_history:
+                    print("（暂无对话历史）")
+                else:
+                    for i, turn in enumerate(conversation_history, 1):
+                        role = "你" if turn["role"] == "user" else "AI"
+                        content = turn["content"][:80] + ("..." if len(turn["content"]) > 80 else "")
+                        print(f"  [{i}] {role}: {content}")
+                continue
+            if query.lower().startswith("mode "):
+                new_mode = query.split(maxsplit=1)[1].strip()
+                if new_mode in ("naive", "local", "global", "hybrid", "mix"):
+                    mode = new_mode
+                    print(f"已切换到 {mode} 模式")
+                else:
+                    print(f"无效模式，可选: naive, local, global, hybrid, mix")
+                continue
 
-            result = await rag.aquery(query, mode=mode)
-            print(f"\n回答: {result}")
+            # 查询（带对话历史）
+            result = await rag.aquery(
+                query,
+                mode=mode,
+                conversation_history=conversation_history,
+                history_turns=history_turns,
+            )
+
+            print(f"\nAI: {result}")
             print("─" * 50)
+
+            # 记录对话历史
+            conversation_history.append({"role": "user", "content": query})
+            conversation_history.append({"role": "assistant", "content": result})
 
         except (KeyboardInterrupt, EOFError):
             print("\n退出查询。")
@@ -211,44 +249,37 @@ async def main():
     # 5. 解析命令行参数
     args = sys.argv[1:]
 
+    # 通用参数
+    mode = "hybrid"
+    history_turns = 10
+    if "--mode" in args:
+        idx = args.index("--mode")
+        if idx + 1 < len(args):
+            mode = args[idx + 1]
+    if "--turns" in args:
+        idx = args.index("--turns")
+        if idx + 1 < len(args):
+            history_turns = int(args[idx + 1])
+
     if "--debug" in args:
         # Debug 模式: query_zz.py --debug [--mode hybrid] ["问题"]
-        mode = "hybrid"
-        if "--mode" in args:
-            idx = args.index("--mode")
-            if idx + 1 < len(args):
-                mode = args[idx + 1]
-
-        # 提取非 flag 参数作为查询
-        query_args = [a for a in args if a not in ("--debug", "--mode", mode)]
+        query_args = [a for a in args if a not in ("--debug", "--mode", mode, "--turns", str(history_turns))]
         if query_args:
-            # 单条 debug 查询
             await debug_query(rag, query_args[0], mode=mode)
         else:
-            # 交互式 debug 查询
             await debug_query_interactive(rag, mode=mode)
 
     elif "--batch" in args:
-        # 批量查询模式: query_zz.py --batch "问题1" "问题2" ...
-        batch_queries = [a for a in args if a != "--batch"]
+        batch_queries = [a for a in args if a not in ("--batch", "--mode", mode, "--turns", str(history_turns))]
         if not batch_queries:
             print("错误: --batch 模式需要至少一个问题参数")
             print("用法: python query_zz.py --batch \"问题1\" \"问题2\"")
             sys.exit(1)
         await batch_query(rag, batch_queries)
 
-    elif "--mode" in args:
-        # 指定查询模式的交互式查询: query_zz.py --mode naive|local|global|hybrid
-        idx = args.index("--mode")
-        if idx + 1 < len(args):
-            mode = args[idx + 1]
-        else:
-            mode = "hybrid"
-        await interactive_query(rag, mode=mode)
-
     else:
-        # 默认交互式查询
-        await interactive_query(rag)
+        # 默认连续对话模式
+        await interactive_query(rag, mode=mode, history_turns=history_turns)
 
     # 6. 清理
     await rag.finalize_storages()
@@ -275,8 +306,9 @@ def run():
     print(f"存储目录: {WORKING_DIR}")
     print()
     print("用法:")
-    print("  交互式:      python query_zz.py")
+    print("  连续对话:     python query_zz.py")
     print("  指定模式:     python query_zz.py --mode naive|local|global|hybrid")
+    print("  指定记忆轮数: python query_zz.py --turns 20")
     print("  批量查询:     python query_zz.py --batch \"问题1\" \"问题2\"")
     print("  Debug模式:    python query_zz.py --debug \"问题\"")
     print("  Debug交互:    python query_zz.py --debug --mode hybrid")
