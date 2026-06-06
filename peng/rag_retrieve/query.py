@@ -55,13 +55,16 @@ def knn_search(
     query_vector: list[float],
     top_k: int = 20,
     source_filter: str | None = None,
+    index: str = None,
 ) -> list[dict]:
     """
     ES 8.x kNN 搜索，返回候选文档列表
 
     Args:
         source_filter: 过滤 metadata.source，支持精确匹配或文件名模糊匹配
+        index: ES 索引名称，默认使用配置的 ES_INDEX
     """
+    idx = index or ES_INDEX
     knn_body = {
         "field": "embedding",
         "query_vector": query_vector,
@@ -86,7 +89,7 @@ def knn_search(
         "size": top_k,
     }
     t0 = time.time()
-    resp = es.search(index=ES_INDEX, body=body)
+    resp = es.search(index=idx, body=body)
     logger.debug(f"[耗时] ES search API: {time.time() - t0:.3f}s")
     hits = resp["hits"]["hits"]
 
@@ -133,12 +136,14 @@ def retrieve(
     top_n: int = 5,
     source_filter: str | None = None,
     show_rerank_diff: bool = True,
+    index: str = None,
 ) -> list[dict]:
     """
     完整检索流程：query → embedding → ES kNN → rerank → 返回 top_n
 
     Args:
         source_filter: 过滤特定来源文件（文件名或路径）
+        index: ES 索引名称，默认使用配置的 ES_INDEX
 
     Returns:
         [{"content", "metadata", "es_score", "rerank_score"}, ...]
@@ -156,7 +161,7 @@ def retrieve(
 
     # 2. ES kNN 检索
     t0 = time.time()
-    candidates = knn_search(es, query_vec, top_k=top_k, source_filter=source_filter)
+    candidates = knn_search(es, query_vec, top_k=top_k, source_filter=source_filter, index=index)
     t_knn = time.time() - t0
     logger.info(f"[耗时] ES kNN: {t_knn:.3f}s (返回 {len(candidates)} 条候选)")
 
@@ -196,7 +201,7 @@ def retrieve(
 
 
 def format_results(results: list[dict]) -> str:
-    """格式化检索结果为可读文本"""
+    """格式化检索结果为 Markdown 文本"""
     if not results:
         return "未找到相关内容。"
 
@@ -209,10 +214,10 @@ def format_results(results: list[dict]) -> str:
         page_str = f"p{page_start}" if page_start == page_end else f"p{page_start}-{page_end}"
         score = r.get("rerank_score", 0)
         parts.append(
-            f"--- [{i}] score={score:.4f} | {source} {page_str} ---\n"
+            f"### {i}. `{source}` {page_str}  |  score={score:.4f}\n\n"
             f"{r['content']}"
         )
-    return "\n\n".join(parts)
+    return "\n\n---\n\n".join(parts)
 
 
 def interactive_mode(es: Elasticsearch, source_filter: str | None = None):

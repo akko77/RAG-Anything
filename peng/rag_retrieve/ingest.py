@@ -394,17 +394,18 @@ def get_es_client() -> Elasticsearch:
     return Elasticsearch(ES_URL)
 
 
-def ensure_index(es: Elasticsearch, reset: bool = False):
+def ensure_index(es: Elasticsearch, reset: bool = False, index: str = None):
     """确保 ES 索引存在，reset=True 则删除重建"""
-    if reset and es.indices.exists(index=ES_INDEX):
-        logger.info(f"删除旧索引: {ES_INDEX}")
-        es.indices.delete(index=ES_INDEX)
+    idx = index or ES_INDEX
+    if reset and es.indices.exists(index=idx):
+        logger.info(f"删除旧索引: {idx}")
+        es.indices.delete(index=idx)
 
-    if not es.indices.exists(index=ES_INDEX):
-        logger.info(f"创建索引: {ES_INDEX}")
-        es.indices.create(index=ES_INDEX, body=INDEX_MAPPING)
+    if not es.indices.exists(index=idx):
+        logger.info(f"创建索引: {idx}")
+        es.indices.create(index=idx, body=INDEX_MAPPING)
     else:
-        logger.info(f"索引已存在: {ES_INDEX}")
+        logger.info(f"索引已存在: {idx}")
 
 
 def make_doc_id(source: str, chunk_id: str) -> str:
@@ -413,8 +414,9 @@ def make_doc_id(source: str, chunk_id: str) -> str:
     return hashlib.md5(raw.encode()).hexdigest()
 
 
-def delete_source_chunks(es: Elasticsearch, source: str):
+def delete_source_chunks(es: Elasticsearch, source: str, index: str = None):
     """删除指定来源文件的所有 chunks（用于更新）"""
+    idx = index or ES_INDEX
     resolved_source = str(Path(source).resolve())
     body = {
         "query": {
@@ -427,7 +429,7 @@ def delete_source_chunks(es: Elasticsearch, source: str):
             }
         }
     }
-    result = es.delete_by_query(index=ES_INDEX, body=body, refresh=True)
+    result = es.delete_by_query(index=idx, body=body, refresh=True)
     deleted = result.get("deleted", 0)
     if deleted > 0:
         logger.info(f"已删除旧数据: {deleted} 条 (source={Path(source).name})")
@@ -489,15 +491,17 @@ def index_chunks(
     embeddings: list[list[float]],
     page_starts: list[int | None] | None = None,
     page_ends: list[int | None] | None = None,
+    index: str = None,
 ):
     """批量写入 ES"""
+    idx = index or ES_INDEX
     actions = []
     for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
         page_start = page_starts[i] if page_starts and i < len(page_starts) else None
         page_end = page_ends[i] if page_ends and i < len(page_ends) else None
         doc_id = make_doc_id(source, f"chunk_{i}")
         actions.append({
-            "_index": ES_INDEX,
+            "_index": idx,
             "_id": doc_id,
             "_source": {
                 "content": chunk,
@@ -521,14 +525,14 @@ def index_chunks(
 # 主流程
 # ============================================================
 
-def ingest_file(file_path: str, es: Elasticsearch, update: bool = False, cached: bool = False):
+def ingest_file(file_path: str, es: Elasticsearch, update: bool = False, cached: bool = False, index: str = None):
     """处理单个文件：解析 → 切片 → embedding → 写入 ES"""
     file_path = str(Path(file_path).resolve())
     logger.info(f"解析文档: {file_path}")
 
     # 如果指定更新模式，先删除旧数据
     if update:
-        delete_source_chunks(es, file_path)
+        delete_source_chunks(es, file_path, index=index)
 
     segments, content_list = parse_file(file_path, cached=cached)
     if not segments:
@@ -561,18 +565,19 @@ def ingest_file(file_path: str, es: Elasticsearch, update: bool = False, cached:
         all_embeddings.extend(embs)
 
     # 写入 ES（包含页码范围）
-    index_chunks(es, file_path, chunks, all_embeddings, page_starts, page_ends)
+    index_chunks(es, file_path, chunks, all_embeddings, page_starts, page_ends, index=index)
 
 
-def ingest_path(path: str, es: Elasticsearch, update: bool = False, cached: bool = False):
+def ingest_path(path: str, es: Elasticsearch, update: bool = False, cached: bool = False, index: str = None):
     """处理文件或目录"""
+    idx = index or ES_INDEX
     p = Path(path)
     if not p.exists():
         logger.error(f"路径不存在: {path}")
         sys.exit(1)
 
     # 确保索引存在
-    ensure_index(es, reset=False)
+    ensure_index(es, reset=False, index=idx)
 
     files = []
     if p.is_file():
@@ -595,14 +600,14 @@ def ingest_path(path: str, es: Elasticsearch, update: bool = False, cached: bool
         logger.info(f"[{i}/{len(files)}] {f.name}")
         logger.info(f"{'='*60}")
         try:
-            ingest_file(str(f), es, update=update, cached=cached)
+            ingest_file(str(f), es, update=update, cached=cached, index=idx)
         except Exception as e:
             logger.error(f"处理失败: {f.name} — {e}")
             continue
 
     # 刷新索引
-    es.indices.refresh(index=ES_INDEX)
-    count = es.count(index=ES_INDEX)["count"]
+    es.indices.refresh(index=idx)
+    count = es.count(index=idx)["count"]
     logger.info(f"\n入库完成，索引中共 {count} 条文档")
 
 
@@ -610,8 +615,10 @@ def search_chunks(
     es: Elasticsearch,
     source: str,
     keyword: str,
+    index: str = None,
 ) -> list[dict]:
     """搜索指定文件中包含关键词的 chunks"""
+    idx = index or ES_INDEX
     resolved_source = str(Path(source).resolve()) if Path(source).exists() else source
 
     search_body = {
@@ -634,7 +641,7 @@ def search_chunks(
         "_source": ["content", "metadata"],
     }
 
-    resp = es.search(index=ES_INDEX, body=search_body, size=20)
+    resp = es.search(index=idx, body=search_body, size=20)
     return resp["hits"]["hits"]
 
 
@@ -642,10 +649,12 @@ def update_single_chunk(
     es: Elasticsearch,
     doc_id: str,
     new_content: str,
+    index: str = None,
 ) -> bool:
     """更新单个 chunk 的内容"""
+    idx = index or ES_INDEX
     try:
-        es.update(index=ES_INDEX, id=doc_id, body={"doc": {"content": new_content}})
+        es.update(index=idx, id=doc_id, body={"doc": {"content": new_content}})
         return True
     except Exception as e:
         logger.error(f"更新失败: {e}")
