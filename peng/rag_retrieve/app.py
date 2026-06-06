@@ -10,10 +10,16 @@ RAG Retrieve Web UI (Gradio)
 """
 
 import sys
+import re
 import time
+import json
 import logging
 import shutil
+import subprocess
+import threading
 from pathlib import Path
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
 
 # 路径设置（与其他模块一致）
 _HERE = Path(__file__).resolve().parent
@@ -30,13 +36,20 @@ from ingest import (
     ingest_file,
     delete_source_chunks,
 )
-from query import retrieve, format_results
+from query import retrieve
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("app")
+
+# SumatraPDF 路径
+SUMATRA_PATH = r"C:\software\PDF阅读器\SumatraPDF\SumatraPDF.exe"
+
+# MinerU/LibreOffice 输出目录
+_MINERU_OUTPUT = _HERE.parent / "mineru_output"
+_LIBREOFFICE_OUTPUT = _HERE.parent / "libreoffice_output"
 
 
 # ============================================================
@@ -55,18 +68,123 @@ def get_es():
 
 
 # ============================================================
+# 文件定位：源文件 → MinerU 转换后的 PDF
+# ============================================================
+
+def find_pdf_for_source(source: str) -> str | None:
+    src = Path(source)
+    stem = src.stem
+
+    if src.suffix.lower() == ".pdf" and src.exists():
+        return str(src)
+
+    candidates = list(_MINERU_OUTPUT.glob(f"{stem}/**/*_layout.pdf"))
+    if candidates:
+        return str(candidates[0])
+
+    candidates = list(_LIBREOFFICE_OUTPUT.glob(f"mineru_output/{stem}/**/*_layout.pdf"))
+    if candidates:
+        return str(candidates[0])
+
+    lo_pdf = _LIBREOFFICE_OUTPUT / f"{stem}.pdf"
+    if lo_pdf.exists():
+        return str(lo_pdf)
+
+    if src.exists():
+        return str(src)
+    return None
+
+
+def open_file_with_sumatra(pdf_path: str, page: int = None):
+    cmd = [SUMATRA_PATH]
+    if page and isinstance(page, int) and page > 0:
+        cmd.extend(["-page", str(page)])
+    cmd.append(pdf_path)
+    subprocess.Popen(cmd)
+
+
+# ============================================================
+# 保存最近一次查询结果
+# ============================================================
+
+_last_results = []
+
+
+# ============================================================
 # Tab 1: 查询检索
 # ============================================================
 
+def highlight_keywords(text: str, query: str) -> str:
+    """对文本中的查询关键词进行 HTML 高亮"""
+    # 提取中文词（连续中文字符，长度>=2）和英文词（长度>=2）
+    keywords = []
+    # 中文词：连续中文，2字以上
+    keywords += re.findall(r'[\u4e00-\u9fff]{2,}', query)
+    # 英文词：2字母以上
+    keywords += re.findall(r'[a-zA-Z]{2,}', query)
+    # 去重、按长度降序（长词优先匹配）
+    keywords = sorted(set(keywords), key=len, reverse=True)
+
+    if not keywords:
+        return text
+
+    # 转义 HTML
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    # 逐个关键词高亮（不区分大小写）
+    for kw in keywords:
+        pattern = re.compile(re.escape(kw), re.IGNORECASE)
+        text = pattern.sub(lambda m: f'<mark class="kw-hl">{m.group()}</mark>', text)
+
+    return text
+
+
+def format_results_html(results: list[dict], query: str = "") -> str:
+    if not results:
+        return "<p>未找到相关内容。</p>"
+
+    parts = []
+    for i, r in enumerate(results):
+        meta = r["metadata"]
+        source = meta.get("source", "unknown")
+        file_name = Path(source).name
+        page_start = meta.get("page_start", "?")
+        page_end = meta.get("page_end", "?")
+        page_str = f"p{page_start}" if page_start == page_end else f"p{page_start}-{page_end}"
+        score = r.get("rerank_score", 0)
+
+        content = r["content"]
+        if query:
+            preview = highlight_keywords(content, query)
+        else:
+            preview = content.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        preview = preview.replace("\n", "<br>")
+
+        parts.append(f'''
+        <div class="result-card" data-idx="{i}">
+          <div class="result-header">
+            <span class="result-num">{i + 1}</span>
+            <a href="#" class="result-link" data-idx="{i}">📄 {file_name}</a>
+            <span class="result-meta">{page_str} | score={score:.4f}</span>
+          </div>
+          <div class="result-body">{preview}</div>
+        </div>''')
+
+    return "\n".join(parts)
+
+
 def do_query(query, source_filter, top_k, top_n, index_name):
-    """执行查询并返回格式化结果"""
+    global _last_results
+
     if not query or not query.strip():
-        return "请输入查询内容。"
+        _last_results = []
+        return "<p>请输入查询内容。</p>"
 
     try:
         es = get_es()
     except Exception as e:
-        return f"无法连接 ES ({ES_URL}): {e}"
+        _last_results = []
+        return f"<p>无法连接 ES ({ES_URL}): {e}</p>"
 
     source = (source_filter or "").strip() or None
     idx = (index_name or "").strip() or None
@@ -83,12 +201,48 @@ def do_query(query, source_filter, top_k, top_n, index_name):
             index=idx,
         )
     except Exception as e:
-        return f"查询失败: {e}"
+        _last_results = []
+        return f"<p>查询失败: {e}</p>"
     elapsed = time.time() - t0
 
-    output = format_results(results)
-    output += f"\n\n---\n\n**耗时: {elapsed:.2f}s** | 候选 {int(top_k)} → 返回 {len(results)}"
-    return output
+    _last_results = results
+
+    html = format_results_html(results, query=query.strip())
+    html += f'''
+    <div class="result-footer">
+      耗时: {elapsed:.2f}s | 候选 {int(top_k)} → 返回 {len(results)} |
+      点击文件名用 SumatraPDF 打开
+    </div>'''
+    return html
+
+
+def do_open_by_idx(idx_str):
+    if not _last_results:
+        return "请先执行查询。"
+
+    try:
+        idx = int(idx_str)
+    except (ValueError, TypeError):
+        return "无效序号。"
+
+    if idx < 0 or idx >= len(_last_results):
+        return f"序号超出范围（0-{len(_last_results)-1}）。"
+
+    r = _last_results[idx]
+    meta = r.get("metadata", {})
+    source = meta.get("source", "")
+    page = meta.get("page_start")
+
+    pdf_path = find_pdf_for_source(source)
+    if not pdf_path:
+        return f"找不到文件: {Path(source).name}"
+
+    try:
+        open_file_with_sumatra(pdf_path, page)
+        page_str = f" 第{page}页" if page and isinstance(page, int) else ""
+        return f"已打开: {Path(pdf_path).name}{page_str}"
+    except Exception as e:
+        return f"打开失败: {e}"
 
 
 # ============================================================
@@ -96,7 +250,6 @@ def do_query(query, source_filter, top_k, top_n, index_name):
 # ============================================================
 
 def do_ingest(files, reset, cached, index_name):
-    """上传文件并入库"""
     if not files:
         return "请先上传文件。"
 
@@ -147,7 +300,6 @@ def do_ingest(files, reset, cached, index_name):
 # ============================================================
 
 def get_index_stats(index_name):
-    """获取索引统计信息"""
     try:
         es = get_es()
     except Exception as e:
@@ -191,7 +343,6 @@ def get_index_stats(index_name):
 
 
 def do_delete_source(source_name, index_name):
-    """删除指定来源文件的数据"""
     if not source_name or not source_name.strip():
         return "请输入文件名。"
 
@@ -212,7 +363,6 @@ def do_delete_source(source_name, index_name):
 
 
 def do_clear_index(index_name):
-    """清空整个索引"""
     try:
         es = get_es()
     except Exception as e:
@@ -233,6 +383,183 @@ def do_clear_index(index_name):
 # ============================================================
 # UI
 # ============================================================
+
+RESULT_CSS = """
+.result-card {
+    border: 1px solid #e0e0e0;
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 12px;
+    background: #fafafa;
+}
+.result-card:hover {
+    border-color: #90caf9;
+    background: #f0f7ff;
+}
+.result-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+.result-num {
+    background: #1976d2;
+    color: white;
+    border-radius: 50%;
+    width: 26px;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: bold;
+    flex-shrink: 0;
+}
+.result-link {
+    color: #1565c0;
+    font-weight: 600;
+    text-decoration: none;
+    font-size: 15px;
+    cursor: pointer;
+}
+.result-link:hover {
+    text-decoration: underline;
+    color: #0d47a1;
+}
+.result-meta {
+    color: #666;
+    font-size: 13px;
+    margin-left: auto;
+}
+.result-body {
+    color: #333;
+    font-size: 13px;
+    line-height: 1.6;
+}
+.kw-hl {
+    background: #fff3cd;
+    color: #856404;
+    padding: 1px 3px;
+    border-radius: 3px;
+    font-weight: 600;
+}
+.result-footer {
+    color: #888;
+    font-size: 13px;
+    padding: 8px 0;
+}
+/* 隐藏 open_idx 输入框 */
+#open_idx_input {
+    display: none !important;
+}
+"""
+
+CLICK_JS = """
+<script>
+// Gradio 6.x API: POST 获取 event_id，再 GET 读取 SSE 结果
+function openFileViaAPI(idx) {
+    var num = String(parseInt(idx));
+    var apiBase = window.location.origin;
+
+    fetch(apiBase + '/gradio_api/call/do_open_by_idx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: [num] })
+    })
+    .then(function(resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+    })
+    .then(function(info) {
+        // Gradio 6.x 返回 { event_id: "..." }
+        var eventId = info.event_id;
+        if (!eventId) throw new Error('No event_id');
+        return fetch(apiBase + '/gradio_api/call/do_open_by_idx/' + eventId);
+    })
+    .then(function(resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.text();
+    })
+    .then(function(sseText) {
+        // SSE 格式: "event: complete\\ndata: [...]\\n\\n"
+        // 提取 data 行中的 JSON
+        var match = sseText.match(/^data:\\s*(.+)$/m);
+        if (match) {
+            var data = JSON.parse(match[1]);
+            var msg = (Array.isArray(data) && data.length > 0) ? data[0] : String(data);
+            // 更新打开状态
+            var statusBox = findStatusBox();
+            if (statusBox) setNativeValue(statusBox, msg);
+        }
+    })
+    .catch(function(err) {
+        console.error('Open file failed:', err);
+        var statusBox = findStatusBox();
+        if (statusBox) setNativeValue(statusBox, '打开失败: ' + err.message);
+    });
+}
+
+function setNativeValue(el, val) {
+    var proto = el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (setter && setter.set) {
+        setter.set.call(el, val);
+    } else {
+        el.value = val;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function findStatusBox() {
+    // 找最近一次查询结果下方的"打开状态" textbox
+    // Gradio 6.x 中 label 文本在 <span> 中
+    var allLabels = document.querySelectorAll('label span, label');
+    for (var i = 0; i < allLabels.length; i++) {
+        if (allLabels[i].textContent.trim() === '打开状态') {
+            // 找到 label 后，在其父级容器中找 textarea
+            var container = allLabels[i].closest('.gradio-container, .gr-block, [class*="textbox"]');
+            if (!container) container = allLabels[i].parentElement.parentElement;
+            var ta = container ? container.querySelector('textarea') : null;
+            if (ta) return ta;
+        }
+    }
+    // 兜底：遍历所有 textarea
+    var all = document.querySelectorAll('textarea');
+    for (var i = 0; i < all.length; i++) {
+        var p = all[i].parentElement;
+        for (var d = 0; d < 8 && p; d++) {
+            if (p.querySelector && p.querySelector('label') &&
+                p.querySelector('label').textContent.indexOf('打开状态') >= 0) return all[i];
+            p = p.parentElement;
+        }
+    }
+    return null;
+}
+
+function attachResultLinks() {
+    document.querySelectorAll('.result-link').forEach(function(link) {
+        if (link._bound) return;
+        link._bound = true;
+        link.addEventListener('click', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var idx = this.getAttribute('data-idx');
+            openFileViaAPI(idx);
+        });
+    });
+}
+
+var observer = new MutationObserver(function() {
+    attachResultLinks();
+});
+observer.observe(document.body, { childList: true, subtree: true });
+setTimeout(attachResultLinks, 500);
+</script>
+"""
+
 
 def create_app():
     with gr.Blocks(title="RAG Retrieve") as demo:
@@ -264,7 +591,7 @@ def create_app():
                     placeholder=f"默认: {ES_INDEX}",
                 )
             query_btn = gr.Button("查询", variant="primary")
-            query_output = gr.Markdown(label="检索结果")
+            query_output = gr.HTML(label="检索结果")
 
             query_btn.click(
                 fn=do_query,
@@ -275,6 +602,22 @@ def create_app():
                 fn=do_query,
                 inputs=[query_input, source_input, top_k_input, top_n_input, query_index_input],
                 outputs=query_output,
+            )
+
+            # 隐藏的输入框，供 JS fallback 使用
+            open_idx_input = gr.Textbox(
+                label="open_idx",
+                placeholder="open_idx",
+                value="",
+                elem_id="open_idx_input",
+                visible=False,
+            )
+            open_status = gr.Textbox(label="打开状态", lines=1)
+
+            open_idx_input.change(
+                fn=do_open_by_idx,
+                inputs=open_idx_input,
+                outputs=open_status,
             )
 
         # --- Tab 2: 文档入库 ---
@@ -330,4 +673,4 @@ def create_app():
 
 if __name__ == "__main__":
     demo = create_app()
-    demo.launch(server_name="0.0.0.0", server_port=7860)
+    demo.launch(server_name="0.0.0.0", server_port=7860, css=RESULT_CSS, head=CLICK_JS)

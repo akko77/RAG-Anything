@@ -1,0 +1,12 @@
+# MinerU output
+mineru_output/
+libreoffice_output/
+
+# Documents
+*.pdf
+*.doc
+*.docx
+*.ppt
+*.pptx
+*.xls
+*.xlsx
