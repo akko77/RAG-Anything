@@ -1,21 +1,18 @@
 #!/usr/bin/env python
 """
-本地 Rerank 函数：通过 Ollama API 调用 Qwen3-Reranker 模型
+本地 Rerank 函数：使用 FlagReranker 模型进行文档重排序
 
 提供兼容 lightrag rerank_model_func 接口的异步函数。
-直接使用 Ollama 已加载的模型，无需额外下载。
+使用 BAAI/bge-reranker-v2-m3 等 cross-encoder 模型，输出连续相关性分数。
 
 用法：
   python peng/rerank_server.py --test       # 测试 rerank 功能
-  python peng/rerank_server.py --test-quick  # 快速测试（不加载模型）
 """
 
 import os
 import sys
-import json
 import asyncio
 import logging
-import aiohttp
 from pathlib import Path
 from typing import List, Dict, Optional
 
@@ -34,8 +31,31 @@ logger = logging.getLogger("rerank")
 # ============================================================
 # 配置
 # ============================================================
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-RERANK_MODEL = os.getenv("RERANK_MODEL", "dengcao/Qwen3-Reranker-8B:Q4_K_M")
+RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
+
+# 延迟加载，避免 import 时就加载模型
+_reranker = None
+
+
+def _get_reranker():
+    """懒加载 FlagReranker 实例"""
+    global _reranker
+    if _reranker is None:
+        # .env 中的 HF_ENDPOINT 可能指向不可用的镜像站，清除后用 HuggingFace 官方源
+        hf_endpoint = os.environ.get("HF_ENDPOINT", "")
+        if hf_endpoint and "hf-mirror.com" in hf_endpoint:
+            os.environ.pop("HF_ENDPOINT", None)
+            logger.info("已清除不可用的 HF_ENDPOINT 镜像，使用 HuggingFace 官方源")
+
+        import torch
+        from FlagEmbedding import FlagReranker
+        logger.info(f"加载 Reranker 模型: {RERANK_MODEL}")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        _reranker = FlagReranker(RERANK_MODEL, use_fp16=True)
+        if device == "cuda":
+            _reranker.model = _reranker.model.cuda()
+        logger.info(f"Reranker 模型加载完成 (device={device})")
+    return _reranker
 
 
 # ============================================================
@@ -48,10 +68,10 @@ async def local_rerank(
     **kwargs,
 ) -> List[Dict]:
     """
-    本地 rerank 函数，通过 Ollama API 调用 Qwen3-Reranker
+    使用 FlagReranker 进行文档重排序
 
-    对每个 query-document 对，让模型判断相关性（输出 yes/no），
-    取 "yes" 的概率作为相关性分数。
+    cross-encoder 对每个 (query, document) 对直接打分，
+    输出连续的 relevance score，比 LLM yes/no 判断精准得多。
 
     Args:
         query: 查询文本
@@ -64,13 +84,21 @@ async def local_rerank(
     if not documents:
         return []
 
-    async with aiohttp.ClientSession() as session:
-        # 并发请求所有文档的相关性判断
-        tasks = [
-            _score_single(session, query, doc)
-            for doc in documents
-        ]
-        scores = await asyncio.gather(*tasks)
+    reranker = _get_reranker()
+
+    # 构造 query-document 对
+    sentence_pairs = [[query, doc] for doc in documents]
+
+    # FlagReranker.compute_score 是同步的，放到线程池避免阻塞事件循环
+    scores = await asyncio.get_event_loop().run_in_executor(
+        None, reranker.compute_score, sentence_pairs
+    )
+
+    # compute_score 返回单个 float 或 list[float]
+    if isinstance(scores, (int, float)):
+        scores = [float(scores)]
+    else:
+        scores = [float(s) for s in scores]
 
     # 构造结果
     results = [
@@ -86,60 +114,6 @@ async def local_rerank(
         results = results[:top_n]
 
     return results
-
-
-async def _score_single(
-    session: aiohttp.ClientSession,
-    query: str,
-    document: str,
-) -> float:
-    """对单个 query-document 对进行相关性评分"""
-
-    prompt = (
-        f"Query: {query}\n"
-        f"Document: {document}\n\n"
-        f"Is this document relevant to the query? "
-        f"Answer with only \"yes\" or \"no\"."
-    )
-
-    payload = {
-        "model": RERANK_MODEL,
-        "prompt": prompt,
-        "stream": False,
-        "options": {
-            "temperature": 0,
-            "num_predict": 3,
-        },
-    }
-
-    try:
-        async with session.post(
-            f"{OLLAMA_BASE_URL}/api/generate",
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=30),
-        ) as resp:
-            if resp.status != 200:
-                logger.warning(f"Ollama API error: {resp.status}")
-                return 0.0
-
-            data = await resp.json()
-            response_text = data.get("response", "").strip().lower()
-
-            # 解析回答
-            if "yes" in response_text:
-                return 1.0
-            elif "no" in response_text:
-                return 0.0
-            else:
-                # 如果回答不是 yes/no，尝试从 context 中推断
-                # Qwen3-Reranker 的 context 包含 token ids
-                # 可以通过 "yes"/"no" token 的概率来判断
-                logger.debug(f"Unexpected rerank response: {response_text}")
-                return 0.5
-
-    except Exception as e:
-        logger.warning(f"Rerank scoring error: {e}")
-        return 0.0
 
 
 # ============================================================
@@ -168,7 +142,7 @@ async def test_rerank():
     print(f"{'─' * 60}")
     for r in results:
         doc_preview = documents[r['index']][:50]
-        print(f"  [{r['relevance_score']:.2f}] {doc_preview}...")
+        print(f"  [{r['relevance_score']:.4f}] {doc_preview}...")
     print(f"{'─' * 60}")
 
     # 测试 top_n
@@ -177,36 +151,7 @@ async def test_rerank():
     print(f"\ntop_n=3 结果:")
     for r in top_results:
         doc_preview = documents[r['index']][:50]
-        print(f"  [{r['relevance_score']:.2f}] {doc_preview}...")
-
-
-async def test_ollama_connection():
-    """测试 Ollama 连接"""
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(
-                f"{OLLAMA_BASE_URL}/api/tags",
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    models = [m["name"] for m in data.get("models", [])]
-                    logger.info(f"Ollama 连接成功，已加载模型: {models}")
-
-                    # 检查 rerank 模型是否存在
-                    rerank_found = any(RERANK_MODEL in m for m in models)
-                    if rerank_found:
-                        logger.info(f"Rerank 模型已找到: {RERANK_MODEL}")
-                    else:
-                        logger.warning(f"Rerank 模型未找到: {RERANK_MODEL}")
-                        logger.warning(f"可用模型: {models}")
-                    return rerank_found
-                else:
-                    logger.error(f"Ollama API error: {resp.status}")
-                    return False
-        except Exception as e:
-            logger.error(f"Ollama 连接失败: {e}")
-            return False
+        print(f"  [{r['relevance_score']:.4f}] {doc_preview}...")
 
 
 # ============================================================
@@ -217,17 +162,13 @@ def main():
 
     parser = argparse.ArgumentParser(description="本地 Rerank 测试")
     parser.add_argument("--test", action="store_true", help="测试 rerank 功能")
-    parser.add_argument("--test-quick", action="store_true", help="快速测试 Ollama 连接")
     args = parser.parse_args()
 
-    if args.test_quick:
-        asyncio.run(test_ollama_connection())
-    elif args.test:
+    if args.test:
         asyncio.run(test_rerank())
     else:
         print("用法:")
         print("  python peng/rerank_server.py --test        # 测试 rerank")
-        print("  python peng/rerank_server.py --test-quick  # 测试连接")
         print()
         print("在 query_zz.py 中已自动集成，无需单独启动服务。")
 
